@@ -1,125 +1,187 @@
+# nf-jdbc-bridge
 
-<img src="mapepire-logo.png" alt="logo" width="200"/>
+nf-jdbc-bridge lets a program query any database that has a JDBC driver by exchanging JSON messages with a Java process over its standard input and output. It is a fork of the [Mapepire server](https://github.com/Mapepire-IBMi/mapepire-server), which was built for Db2 for i, and it speaks the same message protocol, the Mapepire protocol, with a few added fields and requests. [Normal Form](https://github.com/normalform-dev/nf), a tool that lets AI agents answer questions about SQL databases through scripts whose every database call it checks, uses it as its JDBC option: for a database without a native Node adapter, Normal Form starts the bridge as a child process and sends it SQL.
 
-# Mapepire Server
+This page explains how the bridge works and walks through a first query against PostgreSQL. Every request and field is listed in [the protocol reference](docs/PROTOCOL.md).
 
-Server side component for the Mapepire project, which provides a new, convenient way to access Db2 on IBM i.
+## How it works
 
-This provides server-side support for Code for IBM i, more specifically database support. Intended for programmatic interaction.
+Your program starts the bridge with `--single`, writes one JSON request per line to its standard input, and reads one JSON reply per line from its standard output. The bridge turns each request into JDBC calls on the driver you put on its classpath:
 
-Client SDKs for Java, JavaScript, and Python are in the works! 
-
-## Usage
-
-For installation instructions, please see the [Mapepire project documentation](https://mapepire-ibmi.github.io/guides/sysadmin/)
-
-This server-side job processes requests asynchronously. Requests are sent and received
-through simple use of stdin/stdout streams. The intent is that the client program
-is able to launch this process through SSH and interact with it through pipes. 
-
-The data stream is relatively simple. Requests and responses are newline-delimited and
-are formatted in JSON. 
-
-All requests require these two fields to be specified:
-- `id` (string): Since the server can process requests asynchronously, responses are not
-   guaranteed back in the same order as requests were sent. The `id` field passed into
-   the request will be included in the response so that the client can match it up
-   to the request. This can be any string, but should be unique for obvious reasons
-- `type` (string): this specifies the type of request
-
-All responses will include these fields:
-- `id` (string): corresponding to the request ID
-- `success` (boolean): whether or not the request was successful
-- `execution_time` (long): elapsed time in millis
-
-If an error occurs, all responses will include these fields:
-- `error`: a description of the error
-
-Under certain error conditions, responses may contain one or more of these fields:
-- `sql_rc`: the SQL error code
-- `sql_state`: the SQL state
-
-The following request types are currently supported
-
-| Type          | Description   | Additional input fields  | Additional output fields  |
-| ------------- | ------------- | ------------- | -------------  |
-| `connect`     | Connect to the database (implicitly disconnects any existing connection) | `props`: a semicolon-delimited list of connection properties <br/> `application`: the application name (for use in Client Special Registers) <br/> `technique`: database connection technique (`cli` or `tcp`) | `job`: the server job | 
-| `rccl`        | Run CL command (in remote command job) | `cmd`: the CL command | `data`: the resulting messages from the command execution | 
-| `cl`          | Run CL command (in SQL job) | `cmd`: the CL command | `data`: the resulting job log entries |  
-| `sql`         | Run SQL  | `sql`: the SQL statement <br/> `rows`: the maximum number of rows to return on the first request <br/> `terse`: return data in terse format | `metadata`: metadata about the result set <br/> `data`: the data <br/> `is_done`: whether all rows were fetched | 
-| `prepare_sql`         | Prepare SQL statement  | `sql`: the SQL statement <br/> `terse`: return data in terse format | 
-| `execute`         | Execute prepared SQL statement  | `cont_id`: the request ID of the previously-run `sql` or `prepare_sql` <br /> `parameters`: array parameter values corresponding to any parameter markers used. If `parameters` is an array of arrays, then the sql operations are executed as a batch. |   `data`: the data |
-| `prepare_sql_execute`         | Prepare and execute SQL statement  | `parameters`: array parameter values <br/> `terse`: return data in terse format |  `data`: the data |
-| `sqlmore`     | fetch more rows from a previous `sql`/`prepare_sql`/`prepare_sql_execute` request  | `cont_id`: the request ID of the previously-run `sql`/`prepare_sql`/`prepare_sql_execute` request <br/> `rows`: the maximum number of rows to return | `data`: the data <br/> `is_done`: whether all rows were fetched | 
-| `sqlclose`     | close cursor from a previous `sql`/`prepare_sql`/`prepare_sql_execute` request  | `cont_id`: the request ID of the previously-run `sql`/`prepare_sql`/`prepare_sql_execute` request |  | 
-| `getdbjob`     | Get server job for database tasks  |  | `job`: the server job | 
-| `getcljob`     | Get remote command job |  | `job`: the remote command job; an empty string if no job is available/started | 
-| `getversion`   | Get version info  |  | `build_date`: build date <br/> `version`: version | 
-| `ping`         | Liveness check |  | `alive`: this program is still responsive <br/> `db_alive`: there is an active connection to the database |
-| `setconfig`    | Set configuration options | `tracelevel`: see valid trace levels, below <br/> `tracedest`: one of (`file`, `in_mem`) <br/> `jtopentracelevel`: see valid trace levels, below <br/> `jtopentracedest`: one of (`file`, `in_mem`) | `tracedest`, `tracelevel`,`jtopentracedest`, `jtopentracelevel`, | 
-| `gettracedata` | Get trace data |  | `tracedata`: the trace data (as a singular HTML string) <br/> `jtopentracedata`: the JtOpen trace data (plain text) |
-| `getcldoc`     | Get CL command documentation | `path`: the fully qualified IFS path of the command (e.g. "/QSYS.LIB/CRTUSRPRF.CMD") | `html`: the command help documentation in HTML format <br/> `uim`: the command help documentation in UIM format |
-| `getcmdxml`    | Get extended CL command definition XML (the raw command definition, not generated help documentation) | `path`: the fully qualified IFS path of the command (e.g. "/QSYS.LIB/CRTUSRPRF.CMD") | `xml`: the extended command definition XML, as returned by the QCDRCMDD API in CMDD0200 format |
-| `exit      `   | Exit  |  |  | 
-
-Valid trace levels:
-- `OFF`: off
-- `ON`: all except datastream
-- `ERRORS`: errors only
-- `DATASTREAM`: all including data stream
-- `INPUT_AND_ERRORS`: errors and data stream inputs
-
-## Examples
-
-Example request to exit gracefully:
-```json
-{"id": "bye", "type": "exit"}
+```mermaid
+sequenceDiagram
+    participant App as Your program (Normal Form)
+    participant Bridge as nf-jdbc-bridge (java --single)
+    participant Driver as JDBC driver (pgjdbc for PostgreSQL, ...)
+    participant DB as Database
+    App->>Bridge: {"id":"c1","type":"connect","url":"jdbc:postgresql://..."}
+    Bridge->>Driver: DriverManager.getConnection(url, user, password)
+    Driver->>DB: sign on
+    Bridge-->>App: {"id":"c1","success":true}
+    App->>Bridge: {"id":"q1","type":"sql","sql":"SELECT ..."}
+    Bridge->>Driver: execute
+    Driver->>DB: query
+    Bridge-->>App: {"id":"q1","data":[...],"is_done":true,"success":true}
 ```
 
-Example to connect to the database with an initial library list
-```json
-{"id": "conn14", "type": "connect", "props":"naming=system;libraries=jesseg,qiws"}
-```
+Four terms come up throughout:
 
-Example SQL query:
-```json
-{"id": "1l", "type": "sql", "rows":4, "sql":"select * from qiws.qcustcddt"}
-```
+- **Request id.** Every request carries an `id` that you choose, and its reply carries the same `id`. The bridge runs requests on separate threads, so replies can arrive in a different order from the requests, and the id is how you match them.
+- **Single mode.** The `--single` flag makes the bridge talk over standard input and output to the process that started it. One bridge process holds one database connection.
+- **Continuation.** A query returns its first rows in its reply. You fetch the rest with an `sqlmore` request whose `cont_id` is the id of the original query.
+- **Exact numbers.** With `exact_numbers` on, the bridge sends DECIMAL and NUMERIC values as strings that keep their scale (`"10.10"`), and large integers as strings, so no precision is lost in JSON.
 
-Example to fetch more data (4 more rows) from previous query
-```json
-{"id": "2l", "type": "sqlmore", "cont_id":"1l", "rows":4}
-```
+## Quickstart: query PostgreSQL
 
-Example to get the extended command definition XML for a CL command. This is the raw command definition
-(as returned by the QCDRCMDD API in CMDD0200 format), not generated HTML or UIM help documentation:
-```json
-{"id": "cmd1", "type": "getcmdxml", "path": "/QSYS.LIB/CRTUSRPRF.CMD"}
-```
+At the end of this section you will have the bridge connected to a PostgreSQL database and returning rows. We'll build the bridge, download the PostgreSQL driver, start the bridge, and then type requests into it.
 
-The response carries the complete extended command-definition XML document as a single JSON-encoded
-string in the `xml` field (content abbreviated here):
-```json
-{"id":"cmd1","success":true,"execution_time":42,"xml":"...complete extended command-definition XML..."}
-```
+### What you need
 
+- Java 8 or later (`java -version`).
+- Maven 3 (`mvn -version`).
+- git with read access to `github.com/normalform-dev/nf-jdbc-bridge`, which is private.
+- A PostgreSQL database you can reach. The examples use database `shop` at `127.0.0.1:5432` with user `app`; change these to yours.
 
-## Options for customizing behavior
+### Build the bridge
 
-Operation `sql` supports the following Java system properties:
-- `codeserver.jdbc.autoconnect`: Enable SQL to be run without first issuing a `connect` request (uses default values)
-- `codeserver.verbose`: verbose mode
-
-So, for instance:
+Clone the repository and build the server jar:
 
 ```bash
-/QOpenSys/QIBM/ProdData/JavaVM/jdk80/64bit/bin/java -Dcodeserver.jdbc.autoconnect=true -jar codeforibmiserver.jar
+git clone https://github.com/normalform-dev/nf-jdbc-bridge.git
 ```
 
-## Developing and testing the server
+```bash
+cd nf-jdbc-bridge && mvn -B package -DskipTests
+```
 
-1. Clone repository
-2. Maven install
-3. Run and Debug inside of Visual Studio Code:
-   * Debug CLI: debugging CLI mode of the server. JSON stream passed via standard I/O.
-   * Daemon Mode: debugging Daemon Server via websockets. Use one of the available Node.js, Python, etc, libraries in combination of this.
+Maven writes `target/mapepire-server-2.6.0-jar-with-dependencies.jar`. The jar keeps the upstream project's name.
+
+### Download the driver
+
+Copy the PostgreSQL JDBC driver into a `drivers` folder:
+
+```bash
+mvn dependency:copy -Dartifact=org.postgresql:postgresql:42.7.4 -DoutputDirectory=drivers -Dmdep.stripVersion=true
+```
+
+You now have `drivers/postgresql.jar`. Any copy of the driver jar works, including one downloaded from the vendor.
+
+### Start the bridge
+
+Start the bridge with the server jar and the driver on the classpath:
+
+```bash
+java -cp target/mapepire-server-2.6.0-jar-with-dependencies.jar:drivers/postgresql.jar com.github.ibm.mapepire.MapepireServer --single
+```
+
+The bridge prints a few `INFO` lines to standard error and waits for requests in this terminal. On Windows, separate the classpath entries with `;` instead of `:`. Use `-cp` with the main class rather than `-jar`, because `java -jar` ignores the classpath and the bridge would not find the driver.
+
+### Connect
+
+Every request must be one line of JSON. Paste this request into the terminal where the bridge is running, with your password, and press Enter. Send `connect` first, because every SQL request before it fails with `Not connected`:
+
+```json
+{"id":"c1","type":"connect","url":"jdbc:postgresql://127.0.0.1:5432/shop","user":"app","password":"<your-password>","exact_numbers":true}
+```
+
+The bridge replies:
+
+```json
+{"id":"c1","job":null,"success":true,"execution_time":205}
+```
+
+`job` names the server job on IBM i and is `null` on other databases. If the sign-on fails, the reply has `"success":false`, the driver's message in `error`, and its SQLSTATE in `sql_state`:
+
+```json
+{"id":"c1","error":"FATAL: password authentication failed for user \"app\"","success":false,"sql_state":"28P01","sql_rc":0,"execution_time":134}
+```
+
+### Run a query
+
+Send a query with `terse` on, which returns each row as an array:
+
+```json
+{"id":"q1","type":"sql","sql":"SELECT 1 AS n, CAST(10.10 AS numeric(10,2)) AS price, DATE '2025-01-31' AS day","terse":true}
+```
+
+The reply holds the column metadata and the rows. Here it is with each column's metadata shortened to four fields:
+
+```json
+{"id":"q1","has_results":true,"update_count":-1,
+ "metadata":{"column_count":3,"job":null,"columns":[
+   {"name":"n","type":"int4","jdbc_type":4,"scale":0},
+   {"name":"price","type":"numeric","jdbc_type":2,"scale":2},
+   {"name":"day","type":"date","jdbc_type":91,"scale":0}]},
+ "data":[[1,"10.10","2025-01-31"]],"is_done":true,"success":true,"execution_time":15}
+```
+
+`type` is the driver's own type name, and `jdbc_type` is the portable `java.sql.Types` code, so one mapping table covers every driver. The price arrives as the string `"10.10"` because `exact_numbers` is on.
+
+### Bind parameters and page through rows
+
+Send a statement with a parameter marker, and ask for two rows at a time:
+
+```json
+{"id":"q2","type":"prepare_sql_execute","sql":"SELECT x FROM generate_series(1, ?) AS t(x)","parameters":[5],"rows":2,"terse":true}
+```
+
+The reply carries `"data":[[1],[2]]` and `"is_done":false`. Fetch the rest with the query's id as `cont_id`:
+
+```json
+{"id":"m1","type":"sqlmore","cont_id":"q2","rows":10}
+```
+
+The bridge replies with `{"id":"m1","data":[[3],[4],[5]],"is_done":true,"success":true,"execution_time":0}`.
+
+### Stop the bridge
+
+Send `{"id":"bye","type":"exit"}`. The bridge exits at once without waiting for requests still running, so send `exit` only after the replies you need have arrived.
+
+## Connect to other databases
+
+The bridge works with any JDBC driver that registers itself with Java's driver service loader, which almost every current driver does. Put the driver jar on the classpath and put its URL in `connect`. Two drivers have been tested, pgjdbc for PostgreSQL and jt400 (the IBM Toolbox for Java) for Db2 for i, the database built into IBM i:
+
+| Database | Driver jar | `url` in `connect` |
+|---|---|---|
+| PostgreSQL | pgjdbc 42.7.4 (`org.postgresql:postgresql`) | `jdbc:postgresql://<host>:<port>/<database>` |
+| Db2 for i, from another machine | jt400 21.0.7 (`net.sf.jt400:jt400`) | `jdbc:as400:<host>` |
+
+These `connect` fields control the connection:
+
+- `driver` names a driver class to load. Only an old driver that does not register itself needs it.
+- `props` passes driver properties as one string, `name=value;name=value`. A name cannot contain `;` or `=`, and a value cannot contain `;`.
+- `application` sets the application name that the database sees.
+
+For Db2 for i, send these properties:
+
+```json
+"props":"naming=sql;prompt=false;query timeout mechanism=cancel;date format=iso;time format=iso"
+```
+
+`prompt=false` stops jt400 from opening a sign-on window. `query timeout mechanism=cancel` makes a statement's `timeout` cancel it while it runs. Without the two ISO formats, jt400 returns dates and times in the job's own format, such as `01/31/25`.
+
+## Use it from a program
+
+A program that drives the bridge starts it as a child process, writes each request as one line to its standard input, and matches each line it reads from standard output to a request by `id`. It should also:
+
+- **Send decimal parameters as strings**, such as `"10.10"`. A JSON number may already have lost its trailing zero before the bridge reads it.
+- **Wait for a statement's reply before sending the next statement.** The bridge runs requests on separate threads over one connection, so `commit` runs as soon as it arrives, and some drivers, such as pgjdbc, run one statement at a time anyway.
+- **Treat the bridge's exit as the failure of every request still waiting.** Read standard error for diagnostics, because the bridge writes nothing but replies to standard output.
+- **Set a deadline of its own on each request.** `timeout` is in whole seconds, and a bridge that runs out of memory may stop replying, so the program should stop the process when its own deadline passes.
+- **Read catalog rows by position.** Drivers disagree on the case of catalog column names, but JDBC fixes their order.
+
+The [protocol reference](docs/PROTOCOL.md) also covers timeouts, `cancel`, `catalog` and transactions.
+
+## Security
+
+Only in single mode can a client name the URL, driver, user and password, because there the client is the process that started the bridge. In daemon mode, the upstream mode where remote clients connect over a WebSocket, the bridge reads the URL from the `mapepire.jdbc.url` system property and the driver from `mapepire.jdbc.driver`. It then refuses any `connect` that carries those fields.
+
+**Always pass the password in the `password` field.** The bridge masks that field in its trace, but it does not mask a password written into `url` or `props`.
+
+The bridge does not enforce read-only access on databases other than Db2 for i. Use a database user that can only read, or a setting such as PostgreSQL's `default_transaction_read_only`.
+
+## Relationship to Mapepire
+
+nf-jdbc-bridge is a fork of [Mapepire-IBMi/mapepire-server](https://github.com/Mapepire-IBMi/mapepire-server) and is licensed, like it, under the GNU GPL v3 (see [LICENSE](LICENSE)). Its jar, Maven artifact and Java package keep the upstream names, so fixes from upstream merge cleanly. The upstream IBM i features remain, including CL commands, daemon mode and the native IBM i connection; they need jt400 on the classpath and work only against Db2 for i.
+
+[NOTES.md](NOTES.md) records what the fork changed, how it was tested and what remains untested. [DEVELOPMENT.md](DEVELOPMENT.md) covers local development against an IBM i.
