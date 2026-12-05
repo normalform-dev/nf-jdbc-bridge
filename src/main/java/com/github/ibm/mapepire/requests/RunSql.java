@@ -37,7 +37,13 @@ public class RunSql extends BlockRetrievableRequest {
             m_stmt = stmt;
         }
         try {
-            final boolean hasRs = m_stmt.execute(sql);
+            beginStatement(m_stmt);
+            final boolean hasRs;
+            try {
+                hasRs = m_stmt.execute(sql);
+            } finally {
+                endStatement();
+            }
             addReplyData("has_results", hasRs);
             addReplyData("update_count", m_stmt.getLargeUpdateCount());
             if (hasRs) {
@@ -50,6 +56,9 @@ public class RunSql extends BlockRetrievableRequest {
                 m_stmt.close();
             }
         } catch (final Exception _e) {
+            if (_e instanceof SQLException) {
+                noteInterruption((SQLException) _e);
+            }
             try {
                 closeResources();
             } catch (final SQLException _closeErr) {

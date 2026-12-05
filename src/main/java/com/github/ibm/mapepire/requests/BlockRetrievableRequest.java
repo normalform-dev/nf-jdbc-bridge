@@ -2,15 +2,19 @@ package com.github.ibm.mapepire.requests;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.*;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import com.github.ibm.mapepire.ClientRequest;
 import com.github.ibm.mapepire.DataStreamProcessor;
+import com.github.ibm.mapepire.Jt400;
 import com.github.ibm.mapepire.MapepireServer;
 import com.github.ibm.mapepire.SystemConnection;
 import com.github.ibm.mapepire.http.BlobStore;
@@ -34,9 +38,90 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
      */
     private final List<BlobStore.BlobEntry> m_pendingOutputParamSpools = new LinkedList<>();
 
+    /** The statement this request is executing right now, so that a cancel request can reach it; null when idle. */
+    private volatile Statement m_runningStmt = null;
+    /** Set by {@link #cancel()}, and checked once the statement is in place, so an early cancel still counts. */
+    private volatile boolean m_isCancelRequested = false;
+
     protected BlockRetrievableRequest(DataStreamProcessor _io, SystemConnection _conn, JsonObject _reqObj) {
         super(_io, _conn, _reqObj);
         m_isTerseData = getRequestFieldBoolean("terse", false);
+    }
+
+    /**
+     * Get ready to execute a statement for this request: apply the request's {@code timeout} (in seconds), and make
+     * the statement reachable by {@link #cancel()}. Call {@link #endStatement()} when the execution returns.
+     *
+     * @throws SQLException
+     *             with SQLSTATE 57014 if the request was cancelled before its statement started
+     */
+    protected void beginStatement(final Statement _stmt) throws SQLException {
+        // A prepared statement is reused across executions, so a timeout set by an earlier execution is cleared
+        if (null != getRequestField("timeout") || 0 != _stmt.getQueryTimeout()) {
+            _stmt.setQueryTimeout(Math.max(0, getRequestFieldInt("timeout", 0)));
+        }
+        m_runningStmt = _stmt;
+        if (m_isCancelRequested) {
+            m_runningStmt = null;
+            throw new SQLException("The statement was cancelled before it started", "57014");
+        }
+    }
+
+    protected void endStatement() {
+        m_runningStmt = null;
+    }
+
+    /**
+     * Cancel this request's statement with {@link Statement#cancel()}. If the statement has not started yet, it is
+     * refused when it does. Runs on the cancel request's own thread, because some drivers (jt400) block in
+     * {@code cancel()} until the statement stops.
+     * <p>
+     * A driver may ignore a cancel that arrives after the statement is in place here but before the driver counts it
+     * as executing (pgjdbc does), so the cancel is repeated, with growing pauses, until the statement stops or
+     * {@link #CANCEL_RETRY_SECONDS} pass.
+     *
+     * @return {@code true} if a statement was in place and was sent the cancel
+     */
+    public boolean cancel() throws SQLException {
+        m_isCancelRequested = true;
+        final Statement stmt = m_runningStmt;
+        if (null == stmt) {
+            return false;
+        }
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CANCEL_RETRY_SECONDS);
+        long pauseMillis = 10;
+        while (true) {
+            stmt.cancel();
+            if (stmt != m_runningStmt || System.nanoTime() > deadline) {
+                return true;
+            }
+            try {
+                Thread.sleep(pauseMillis);
+            } catch (final InterruptedException _e) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+            if (stmt != m_runningStmt) {
+                return true;
+            }
+            pauseMillis = Math.min(500, pauseMillis * 2);
+        }
+    }
+
+    /** How long {@link #cancel()} keeps repeating a cancel that the driver has not acted on */
+    private static final int CANCEL_RETRY_SECONDS = 5;
+
+    /**
+     * Say in the reply whether a failed statement was cancelled or ran past its timeout. A driver reports both the
+     * same way (pgjdbc with SQLSTATE 57014, jt400 with HY008, because both implement the timeout with a cancel), so
+     * the reply carries {@code cancelled} or {@code timed_out} to tell them apart.
+     */
+    protected void noteInterruption(final SQLException _e) {
+        if (m_isCancelRequested) {
+            addReplyData("cancelled", true);
+        } else if (0 < getRequestFieldInt("timeout", 0) && (_e instanceof SQLTimeoutException || "57014".equals(_e.getSQLState()) || "HY008".equals(_e.getSQLState()))) {
+            addReplyData("timed_out", true);
+        }
     }
 
     synchronized List<Object> getNextDataBlock(final int _numRows) throws SQLException {
@@ -65,9 +150,10 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             Map<String, Object> parmInfo = new LinkedHashMap<String, Object>();
             parmInfo.put("index", i);
             parmInfo.put("type", parmMeta.getParameterTypeName(i));
+            parmInfo.put("jdbc_type", parmMeta.getParameterType(i));
             parmInfo.put("precision", parmMeta.getPrecision(i));
             parmInfo.put("scale", parmMeta.getScale(i));
-            if (parmMeta instanceof AS400JDBCParameterMetaData) {
+            if (Jt400.isAvailable() && parmMeta instanceof AS400JDBCParameterMetaData) {
                 AS400JDBCParameterMetaData db2ParmMeta = (AS400JDBCParameterMetaData) parmMeta;
                 parmInfo.put("name", db2ParmMeta.getDB2ParameterName(i));
                 parmInfo.put("ccsid", db2ParmMeta.getParameterCCSID(i));
@@ -80,7 +166,9 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     jsonValue = null;
                 } else if (value instanceof CharSequence) {
                     jsonValue = value.toString().trim();
-                } else if (value instanceof Number || value instanceof Boolean) {
+                } else if (value instanceof Number) {
+                    jsonValue = numberForResponse((Number) value, parmMeta.getParameterType(i), conn.isExactNumbers());
+                } else if (value instanceof Boolean) {
                     jsonValue = value;
                 } else if (value instanceof Blob) {
                     Blob blob = (Blob) value;
@@ -199,11 +287,12 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     ret.m_deferredRs = _rs;
                     ret.m_deferredCloseStatement = !(_rs.getStatement() instanceof PreparedStatement);
                 } else {
-                    // No pending spools — safe to close now
-                    if (_rs.getStatement() instanceof PreparedStatement) {
+                    // No pending spools — safe to close now. A DatabaseMetaData result set may have no statement.
+                    final Statement owner = _rs.getStatement();
+                    if (null == owner || owner instanceof PreparedStatement) {
                         _rs.close();
                     } else {
-                        _rs.getStatement().close();
+                        owner.close();
                     }
                 }
                 break;
@@ -223,7 +312,9 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     if (columnType == Types.CHAR || columnType == Types.NCHAR) {
                         cellDataForResponse = ((String) cellDataForResponse).replaceAll("\\s+$", "");
                     }
-                } else if (cellData instanceof Number || cellData instanceof Boolean) {
+                } else if (cellData instanceof Number) {
+                    cellDataForResponse = numberForResponse((Number) cellData, _rs.getMetaData().getColumnType(col), _conn.isExactNumbers());
+                } else if (cellData instanceof Boolean) {
                     cellDataForResponse = cellData;
                 } else if (cellData instanceof Blob) {
                     Blob blob = (Blob) cellData;
@@ -262,6 +353,55 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             ret.add(_isTerseDataFormat ? terseRowData : mapRowData);
         }
         return ret;
+    }
+
+    /** The largest integer that a JSON number parsed as an IEEE 754 double keeps exactly: 2^53 - 1 */
+    private static final long MAX_EXACT_JSON_INTEGER = 9007199254740991L;
+    private static final BigInteger MAX_EXACT_JSON_BIG_INTEGER = BigInteger.valueOf(MAX_EXACT_JSON_INTEGER);
+
+    /**
+     * Convert a numeric value into what the response carries for it.
+     * <p>
+     * NaN and the infinities are always sent as the strings {@code NaN}, {@code Infinity} and {@code -Infinity},
+     * because JSON has no numbers for them and the reply writer would otherwise fail.
+     * <p>
+     * With exact numbers on, DECIMAL and NUMERIC values are sent as plain decimal strings that keep their scale
+     * ({@code 10.10}, never {@code 10.1} or {@code 1E+1}), and integers outside +/-(2^53 - 1) are sent as strings,
+     * because a client that parses JSON numbers into doubles would change them. Everything else stays a number.
+     *
+     * @param _value
+     *            the value the driver returned
+     * @param _sqlType
+     *            the column's or parameter's {@link Types} code
+     * @param _isExact
+     *            whether the client asked for exact numbers on {@code connect}
+     * @return the value to put in the response
+     */
+    static Object numberForResponse(final Number _value, final int _sqlType, final boolean _isExact) {
+        if (_value instanceof Double || _value instanceof Float) {
+            final double d = _value.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                return _value.toString();
+            }
+            return _value;
+        }
+        if (!_isExact) {
+            return _value;
+        }
+        if (_value instanceof BigDecimal) {
+            return ((BigDecimal) _value).toPlainString();
+        }
+        if (Types.DECIMAL == _sqlType || Types.NUMERIC == _sqlType) {
+            return _value.toString();
+        }
+        if (_value instanceof BigInteger) {
+            return ((BigInteger) _value).abs().compareTo(MAX_EXACT_JSON_BIG_INTEGER) > 0 ? _value.toString() : _value;
+        }
+        if (_value instanceof Long) {
+            final long l = _value.longValue();
+            return (l > MAX_EXACT_JSON_INTEGER || l < -MAX_EXACT_JSON_INTEGER) ? _value.toString() : _value;
+        }
+        return _value;
     }
 
     // -------------------------------------------------------------------------
@@ -382,6 +522,7 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             final Map<String, Object> columnAttrs = new LinkedHashMap<String, Object>();
             columnAttrs.put("name", _md.getColumnName(i));
             columnAttrs.put("type", _md.getColumnTypeName(i));
+            columnAttrs.put("jdbc_type", _md.getColumnType(i));
             columnAttrs.put("display_size", _md.getColumnDisplaySize(i));
             columnAttrs.put("label", _md.getColumnLabel(i));
             columnAttrs.put("precision", _md.getPrecision(i));

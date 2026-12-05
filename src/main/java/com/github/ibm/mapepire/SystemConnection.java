@@ -133,6 +133,69 @@ public class SystemConnection {
     private final WeakHashMap<String, Boolean> m_knownWhetherBasicQuerySql = new WeakHashMap<String, Boolean>();
 
     /**
+     * A database reached through a JDBC URL and the driver for it, instead of the IBM i connection that the server
+     * builds itself. When this is {@code null} the server connects to IBM i exactly as it always has.
+     */
+    public static final class JdbcTarget {
+        private final String m_url;
+        private final String m_driverClass;
+        private final String m_user;
+        /** A secret: never logged, traced, or included in an exception message. */
+        private final char[] m_password;
+
+        /**
+         * @param _url
+         *            the JDBC URL; must start with {@code jdbc:}
+         * @param _driverClass
+         *            the driver class to load, or {@code null} to rely on the drivers that JDBC finds on the
+         *            classpath by itself
+         * @param _user
+         *            the user to sign on as, or {@code null} to sign on with whatever the URL carries
+         * @param _password
+         *            the password for {@code _user}, or {@code null}
+         */
+        public JdbcTarget(final String _url, final String _driverClass, final String _user, final char[] _password) {
+            if (null == _url || !_url.toLowerCase(Locale.ROOT).startsWith("jdbc:")) {
+                throw new IllegalArgumentException("Invalid JDBC URL: it must start with 'jdbc:'");
+            }
+            m_url = _url;
+            m_driverClass = StringUtils.isEmpty(_driverClass) ? null : _driverClass;
+            m_user = StringUtils.isEmpty(_user) ? null : _user;
+            m_password = _password;
+        }
+
+        /** @return the URL scheme, such as {@code jdbc:postgresql}, which is safe to log */
+        public String getScheme() {
+            final int secondColon = m_url.indexOf(':', "jdbc:".length());
+            return secondColon < 0 ? m_url : m_url.substring(0, secondColon);
+        }
+
+        /** @return {@code true} if this target is Db2 for i through jt400 */
+        public boolean isIBMi() {
+            return "jdbc:as400".equalsIgnoreCase(getScheme());
+        }
+
+        Connection connect(final Properties _props) throws SQLException, ClassNotFoundException {
+            if (null != m_driverClass) {
+                // Loading the class runs its static initializer, which registers it with DriverManager
+                Class.forName(m_driverClass, true, SystemConnection.class.getClassLoader());
+            }
+            final Properties props = new Properties();
+            props.putAll(_props);
+            if (null != m_user) {
+                props.setProperty("user", m_user);
+            }
+            if (null != m_password) {
+                props.setProperty("password", new String(m_password));
+            }
+            return DriverManager.getConnection(m_url, props);
+        }
+    }
+
+    private volatile JdbcTarget m_jdbcTarget = null;
+    private volatile boolean m_isExactNumbers = false;
+
+    /**
      * Create a connection for single mode. The user, host, and password are taken from the
      * {@code mapepire.debug.*} system properties, falling back to the user the server process runs as on the
      * local system.
@@ -205,6 +268,42 @@ public class SystemConnection {
         m_rawCredentials = _rawCredentials;
     }
 
+    /**
+     * Choose the database for the next {@link #reconnect}. A {@code null} target means IBM i, reached the way the
+     * server always has.
+     */
+    public synchronized void setJdbcTarget(final JdbcTarget _target) {
+        m_jdbcTarget = _target;
+    }
+
+    /**
+     * Build a JDBC target for daemon mode, signing on with the user and password the client authenticated with.
+     */
+    public JdbcTarget newJdbcTargetWithClientCredentials(final String _url, final String _driverClass) {
+        return new JdbcTarget(_url, _driverClass, m_userProfile, m_password);
+    }
+
+    /**
+     * @return {@code true} if this connection is to Db2 for i, so that the IBM i requests ({@code cl}, {@code dove},
+     *         {@code getdbjob} and the rest) can work. A connection that was never given a JDBC URL is IBM i.
+     */
+    public boolean isIBMi() {
+        final JdbcTarget target = m_jdbcTarget;
+        return null == target || target.isIBMi();
+    }
+
+    /**
+     * Set whether DECIMAL and NUMERIC values, and integers outside the range a JSON number keeps exactly, are sent
+     * as strings. Older clients expect numbers, so this is off unless the client asks for it on {@code connect}.
+     */
+    public void setExactNumbers(final boolean _isExactNumbers) {
+        m_isExactNumbers = _isExactNumbers;
+    }
+
+    public boolean isExactNumbers() {
+        return m_isExactNumbers;
+    }
+
     public static boolean isRunningOnIBMi() {
         return System.getProperty("os.name", "").contains("400") || new File("/usr/bin/qsh").exists();
     }
@@ -236,7 +335,7 @@ public class SystemConnection {
      */
     public synchronized AS400 getSystem() throws SQLException {
         final Connection connection = getJdbcConnection();
-        if (connection instanceof AS400JDBCConnection) {
+        if (Jt400.isAvailable() && connection instanceof AS400JDBCConnection) {
             return ((AS400JDBCConnection) connection).getSystem();
         }
         return null;
@@ -247,14 +346,18 @@ public class SystemConnection {
      * connection. Never fails: if the name cannot be determined, the error is traced and a placeholder is
      * returned.
      *
-     * @return the qualified job name, or {@code ??????/??????/??????} if it cannot be determined
+     * @return the qualified job name, or {@code ??????/??????/??????} if it cannot be determined, or {@code null}
+     *         if the connection is not to IBM i
      * @throws SQLException
      *             declared for callers; not currently thrown
      */
     public String getJdbcJobName() throws SQLException {
+        if (!isIBMi()) {
+            return null;
+        }
         try {
             final Connection c = getJdbcConnection();
-            if (c instanceof AS400JDBCConnection) {
+            if (Jt400.isAvailable() && c instanceof AS400JDBCConnection) {
                 return makePrettyJobNameFromJt400Name(((AS400JDBCConnection) c).getServerJobIdentifier());
             }
             return c.getClass().getMethod("getServerJobName").invoke(c).toString();
@@ -335,6 +438,14 @@ public class SystemConnection {
                 jdbcPropsStr = _jdbcProps;
             }
 
+            final JdbcTarget target = m_jdbcTarget;
+            if (null != target) {
+                return connectToJdbcTarget(target, jdbcPropsStr, _applicationName);
+            }
+            if (!Jt400.isAvailable()) {
+                throw new SQLException("No JDBC URL was given, and the IBM i driver (jt400) is not on the classpath");
+            }
+
             if (isUsingKerberos()) {
                 // Create AS400 object
                 final AS400 as400System;
@@ -347,18 +458,7 @@ public class SystemConnection {
                 }
 
                 // Parse JDBC properties into Properties object
-                final Properties jdbcProps = new Properties();
-                if (StringUtils.isNonEmpty(jdbcPropsStr)) {
-                    final String[] propPairs = jdbcPropsStr.split(";");
-                    for (final String pair : propPairs) {
-                        if (StringUtils.isNonEmpty(pair)) {
-                            final String[] keyValue = pair.split("=", 2);
-                            if (2 == keyValue.length) {
-                                jdbcProps.setProperty(keyValue[0].trim(), keyValue[1].trim());
-                            }
-                        }
-                    }
-                }
+                final Properties jdbcProps = parseJdbcProps(jdbcPropsStr);
 
                 // Create AS400JDBCConnection from AS400 object
                 final AS400JDBCDriver driver = new AS400JDBCDriver();
@@ -404,6 +504,59 @@ public class SystemConnection {
         } catch (final Exception _e) {
             throw new SQLException(_e);
         }
+    }
+
+    /**
+     * Open a connection to a database named by a JDBC URL, through whatever driver the classpath holds for it.
+     * Basic-query-only mode is enforced with Db2 for i features (a read-only probe and {@code QSYS2.PARSE_STATEMENT}),
+     * so on any other engine the connection is refused rather than opened without that protection.
+     */
+    private Connection connectToJdbcTarget(final JdbcTarget _target, final String _jdbcPropsStr, final String _applicationName) throws Exception {
+        if (m_isBasicQueryOnly && !_target.isIBMi()) {
+            throw new SQLException(BASIC_QUERY_ONLY_MESSAGE + ": basic-query-only mode can only be enforced on Db2 for i, not on " + _target.getScheme(),
+                    SQLSTATE_NOT_AUTHORIZED, BASIC_QUERY_ONLY_VENDOR_CODE);
+        }
+        getTracer().logInfo("Connecting through the JDBC driver for " + _target.getScheme());
+        final Connection conn = _target.connect(parseJdbcProps(_jdbcPropsStr));
+        try {
+            m_conn = verifyReadOnlyAtDriver(conn);
+        } catch (final Exception _e) {
+            try {
+                conn.close();
+            } catch (final SQLException _closeErr) {
+                _e.addSuppressed(_closeErr);
+            }
+            throw _e;
+        }
+        try {
+            m_conn.setClientInfo(m_clientRegs.getProperties(_applicationName));
+        } catch (final SQLException _e) {
+            // Client info is informational, and drivers differ in which names they accept
+            getTracer().logInfo("The driver did not accept the client information: " + _e.getMessage());
+        }
+        return m_conn;
+    }
+
+    /**
+     * Parse semicolon-separated {@code name=value} JDBC properties. Pairs without an {@code =} are ignored.
+     *
+     * @param _jdbcPropsStr
+     *            the properties, or {@code null}
+     * @return the parsed properties, never {@code null}
+     */
+    private static Properties parseJdbcProps(final String _jdbcPropsStr) {
+        final Properties jdbcProps = new Properties();
+        if (StringUtils.isNonEmpty(_jdbcPropsStr)) {
+            for (final String pair : _jdbcPropsStr.split(";")) {
+                if (StringUtils.isNonEmpty(pair)) {
+                    final String[] keyValue = pair.split("=", 2);
+                    if (2 == keyValue.length) {
+                        jdbcProps.setProperty(keyValue[0].trim(), keyValue[1].trim());
+                    }
+                }
+            }
+        }
+        return jdbcProps;
     }
 
     /**

@@ -6,11 +6,20 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.UnsupportedEncodingException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 import com.github.ibm.mapepire.requests.BadReq;
 import com.github.ibm.mapepire.requests.BlockRetrievableRequest;
+import com.github.ibm.mapepire.requests.CancelSql;
+import com.github.ibm.mapepire.requests.GetCatalog;
+import com.github.ibm.mapepire.requests.TransactionControl;
 import com.github.ibm.mapepire.requests.CloseSqlCursor;
 import com.github.ibm.mapepire.requests.DoVe;
 import com.github.ibm.mapepire.requests.Exit;
@@ -44,9 +53,29 @@ public class DataStreamProcessor implements Runnable {
     private final SystemConnection m_conn;
     private final BufferedReader m_in;
     private final PrintStream m_out;
-    private final Map<String, RunSql> m_queriesMap = new HashMap<String, RunSql>();
+    private final Map<String, BlockRetrievableRequest> m_queriesMap = new HashMap<String, BlockRetrievableRequest>();
+    /** Requests whose statement may be executing, by id, so that a {@code cancel} request can find them */
+    private final Map<String, BlockRetrievableRequest> m_inFlight = new ConcurrentHashMap<String, BlockRetrievableRequest>();
     private final Map<String, PrepareSql> m_prepStmtMap = new HashMap<String, PrepareSql>();
     private final boolean m_isTestMode;
+
+    /** Requests that need Db2 for i or the IBM i host servers, and so fail on any other database */
+    private static final Set<String> IBM_I_ONLY_TYPES = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "rccl", "cl", "dove", "getdbjob", "getrccljob", "getcldoc", "getcmdxml")));
+
+    /** Matches a JSON {@code "password": "..."} member, so that it can be masked before a request is traced */
+    private static final Pattern PASSWORD_MEMBER = Pattern.compile("(\"password\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"");
+
+    /**
+     * Mask any password in a raw request line, because every request is traced and a {@code connect} request may
+     * carry one.
+     */
+    static String redactSecrets(final String _requestString) {
+        if (!_requestString.contains("password")) {
+            return _requestString;
+        }
+        return PASSWORD_MEMBER.matcher(_requestString).replaceAll("$1\"***\"");
+    }
 
     public DataStreamProcessor(final InputStream _in, final PrintStream _out, final SystemConnection _conn,
             final boolean _isTestMode)
@@ -94,7 +123,7 @@ public class DataStreamProcessor implements Runnable {
                 if (StringUtils.isEmpty(requestString)) {
                     continue;
                 }
-                m_conn.getTracer().logDatastreamIn(requestString);
+                m_conn.getTracer().logDatastreamIn(redactSecrets(requestString));
                 if (requestString.startsWith("//")) {
                     continue;
                 }
@@ -132,6 +161,10 @@ public class DataStreamProcessor implements Runnable {
         }
         final JsonElement contId = reqObj.get("cont_id");
         final String typeString = type.getAsString();
+        if (IBM_I_ONLY_TYPES.contains(typeString) && !m_conn.isIBMi()) {
+            dispatch(new BadReq(this, m_conn, reqObj, "the '" + typeString + "' request is only supported on IBM i"));
+            return;
+        }
         switch (typeString) {
             case "ping":
                 dispatch(new Ping(this, m_conn, reqObj));
@@ -139,6 +172,7 @@ public class DataStreamProcessor implements Runnable {
             case "sql":
                 final RunSql runSqlReq = new RunSql(this, m_conn, reqObj);
                 m_queriesMap.put(runSqlReq.getId(), runSqlReq);
+                m_inFlight.put(runSqlReq.getId(), runSqlReq);
                 dispatch(runSqlReq);
                 break;
             case "prepare_sql":
@@ -149,6 +183,7 @@ public class DataStreamProcessor implements Runnable {
             case "prepare_sql_execute":
                 final PrepareSql prepSqlExecReq = new PrepareSql(this, m_conn, reqObj, true);
                 m_prepStmtMap.put(prepSqlExecReq.getId(), prepSqlExecReq);
+                m_inFlight.put(prepSqlExecReq.getId(), prepSqlExecReq);
                 dispatch(prepSqlExecReq);
                 break;
             case "sqlmore": {
@@ -196,7 +231,30 @@ public class DataStreamProcessor implements Runnable {
                     dispatch(new BadReq(this, m_conn, reqObj, "invalid correlation ID"));
                     break;
                 }
-                dispatch(new PreparedExecute(this, reqObj, prevP));
+                final PreparedExecute executeReq = new PreparedExecute(this, reqObj, prevP);
+                m_inFlight.put(executeReq.getId(), executeReq);
+                dispatch(executeReq);
+                break;
+            case "cancel": {
+                if (null == contId) {
+                    dispatch(new BadReq(this, m_conn, reqObj, "Correlation ID not specified"));
+                    break;
+                }
+                // A request may finish while its cancel is on the way, and finished requests are not kept, so a
+                // cancel for an id that is not in flight is not an error: the reply just says it was not running
+                dispatch(new CancelSql(this, m_conn, reqObj, m_inFlight.get(contId.getAsString())));
+                break;
+            }
+            case "catalog": {
+                final GetCatalog catalogReq = new GetCatalog(this, m_conn, reqObj);
+                m_queriesMap.put(catalogReq.getId(), catalogReq);
+                dispatch(catalogReq);
+                break;
+            }
+            case "commit":
+            case "rollback":
+            case "setautocommit":
+                dispatch(new TransactionControl(this, m_conn, reqObj, typeString));
                 break;
             case "rccl":
                 dispatch(new RunCL(this, m_conn, reqObj));
@@ -257,6 +315,11 @@ public class DataStreamProcessor implements Runnable {
             m_conn.getTracer().logDatastreamOut(_response);
             m_out.flush();
         }
+    }
+
+    /** Called by every request once its reply is sent, so that a finished request can no longer be cancelled. */
+    public void requestFinished(final ClientRequest _req) {
+        m_inFlight.remove(_req.getId(), _req);
     }
 
     public void end() {

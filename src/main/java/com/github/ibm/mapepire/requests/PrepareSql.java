@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.github.ibm.mapepire.DataStreamProcessor;
+import com.github.ibm.mapepire.Jt400;
 import com.github.ibm.mapepire.SystemConnection;
 import com.google.gson.JsonObject;
 import com.ibm.as400.access.AS400JDBCPreparedStatement;
@@ -66,7 +67,13 @@ public class PrepareSql extends BlockRetrievableRequest {
             throw _e;
         }
         if (null != m_executeTask) {
-            m_executeTask.go();
+            try {
+                m_executeTask.go();
+            } catch (final Exception _e) {
+                // Carry the execution's cancelled or timed_out flag into this request's error reply
+                mergeReplyData(m_executeTask);
+                throw _e;
+            }
             m_rs = m_executeTask.m_rs;
             mergeReplyData(m_executeTask);
         }
@@ -91,6 +98,7 @@ public class PrepareSql extends BlockRetrievableRequest {
                 final Map<String, Object> columnAttrs = new LinkedHashMap<String, Object>();
                 columnAttrs.put("name", rsMetaData.getColumnName(i));
                 columnAttrs.put("type", rsMetaData.getColumnTypeName(i));
+                columnAttrs.put("jdbc_type", rsMetaData.getColumnType(i));
                 columnAttrs.put("display_size", rsMetaData.getColumnDisplaySize(i));
                 columnAttrs.put("label", rsMetaData.getColumnLabel(i));
                 columnAttrs.put("precision", rsMetaData.getPrecision(i));
@@ -112,6 +120,7 @@ public class PrepareSql extends BlockRetrievableRequest {
             for (int i = 1; i <= pMeta.getParameterCount(); ++i) {
                 final Map<String, Object> parmData = new LinkedHashMap<String, Object>();
                 parmData.put("type", pMeta.getParameterTypeName(i));
+                parmData.put("jdbc_type", pMeta.getParameterType(i));
                 parmData.put("mode", getModeString(pMeta.getParameterMode(i)));
                 parmData.put("precision", pMeta.getPrecision(i));
                 parmData.put("scale", pMeta.getScale(i));
@@ -125,7 +134,7 @@ public class PrepareSql extends BlockRetrievableRequest {
     }
 
     private static String getDb2ParameterName(final PreparedStatement _stmt, final int _parameterIndex) throws SQLException {
-        if (_stmt instanceof AS400JDBCPreparedStatement) {
+        if (Jt400.isAvailable() && _stmt instanceof AS400JDBCPreparedStatement) {
             return ((AS400JDBCPreparedStatement) _stmt).getDB2ParameterName(_parameterIndex);
         }
         return "?";
@@ -149,6 +158,16 @@ public class PrepareSql extends BlockRetrievableRequest {
             default:
                 return "UNKNOWN";
         }
+    }
+
+    /** Cancel the prepare, or the execution that {@code prepare_sql_execute} runs right after it. */
+    @Override
+    public boolean cancel() throws SQLException {
+        final boolean wasPrepareRunning = super.cancel();
+        if (null != m_executeTask) {
+            return m_executeTask.cancel() || wasPrepareRunning;
+        }
+        return wasPrepareRunning;
     }
 
     PreparedStatement getStatement() {
