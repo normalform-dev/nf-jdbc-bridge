@@ -92,7 +92,8 @@ public abstract class ClientRequest implements Runnable {
         try {
             go();
             addReplyData("success", true);
-        } catch (final Exception _e) {
+        } catch (final Throwable _e) {
+            // Errors such as OutOfMemoryError are caught too, so that every reply says whether it succeeded
             getConnection().getTracer().logErr(_e);
             addReplyData("error", "" + getErrorStringFromException(_e));
             addReplyData("success", false);
