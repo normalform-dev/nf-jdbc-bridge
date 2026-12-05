@@ -1,4 +1,4 @@
-# mapepire-jdbc: notes on the fork
+# nf-jdbc-bridge: notes on the fork
 
 This repository is a private fork of [Mapepire-IBMi/mapepire-server](https://github.com/Mapepire-IBMi/mapepire-server) that lets the server reach any database with a JDBC driver, not only Db2 for i. Normal Form will use it as the bridge for JDBC engines (see Phase 2 of `docs/ROADMAP.md` in the Normal Form repository). The work lives on the `jdbc-generic` branch. `main` carries upstream's history plus this fork's commits, including two that adapt upstream's automation (described below), and the `upstream` remote points at the original repository with pushing disabled.
 
