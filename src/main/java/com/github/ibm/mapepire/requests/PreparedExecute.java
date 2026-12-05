@@ -69,6 +69,7 @@ public class PreparedExecute extends BlockRetrievableRequest {
     }
 
     private void addJsonArrayParameters(PreparedStatement stmt, JsonArray arr) throws SQLException {
+        final boolean isIBMi = getSystemConnection().isIBMi();
         for (int i = 1; i <= arr.size(); ++i) {
             JsonElement element = arr.get(-1 + i);
             if (element.isJsonNull()) {
@@ -80,15 +81,21 @@ public class PreparedExecute extends BlockRetrievableRequest {
                 } else if (stmt instanceof CallableStatement
                         && ParameterMetaData.parameterModeInOut == stmt.getParameterMetaData().getParameterMode(i)) {
                     ((CallableStatement) stmt).registerOutParameter(i, stmt.getParameterMetaData().getParameterType(i));
-                    setParameterValue(stmt, i, element.getAsString());
+                    setParameterValue(stmt, i, element.getAsString(), isIBMi);
                 } else {
-                    setParameterValue(stmt, i, element.getAsString());
+                    setParameterValue(stmt, i, element.getAsString(), isIBMi);
                 }
             }
         }
     }
 
-    private static void setParameterValue(PreparedStatement stmt, int i, String value) throws SQLException {
+    /**
+     * Bind one parameter from its JSON text. Db2 for i converts a string to the parameter's type on its own, so on
+     * IBM i every non-binary value is bound with {@code setString}, as before. Other drivers can be strict (pgjdbc
+     * sends a string as {@code varchar}, and PostgreSQL then has no {@code integer = varchar} operator), so there the
+     * value is bound with {@code setObject} and the parameter's {@link Types} code, and the driver converts it.
+     */
+    private static void setParameterValue(PreparedStatement stmt, int i, String value, boolean isIBMi) throws SQLException {
         int paramType = stmt.getParameterMetaData().getParameterType(i);
         switch (paramType) {
             case Types.BLOB:
@@ -113,7 +120,11 @@ public class PreparedExecute extends BlockRetrievableRequest {
                 stmt.setString(i, value);
                 break;
             default:
-                stmt.setString(i, value);
+                if (isIBMi) {
+                    stmt.setString(i, value);
+                } else {
+                    stmt.setObject(i, value, paramType);
+                }
                 break;
         }
     }

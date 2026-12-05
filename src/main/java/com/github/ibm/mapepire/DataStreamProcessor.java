@@ -6,8 +6,13 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.UnsupportedEncodingException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 import com.github.ibm.mapepire.requests.BadReq;
 import com.github.ibm.mapepire.requests.BlockRetrievableRequest;
@@ -47,6 +52,24 @@ public class DataStreamProcessor implements Runnable {
     private final Map<String, RunSql> m_queriesMap = new HashMap<String, RunSql>();
     private final Map<String, PrepareSql> m_prepStmtMap = new HashMap<String, PrepareSql>();
     private final boolean m_isTestMode;
+
+    /** Requests that need Db2 for i or the IBM i host servers, and so fail on any other database */
+    private static final Set<String> IBM_I_ONLY_TYPES = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "rccl", "cl", "dove", "getdbjob", "getrccljob", "getcldoc", "getcmdxml")));
+
+    /** Matches a JSON {@code "password": "..."} member, so that it can be masked before a request is traced */
+    private static final Pattern PASSWORD_MEMBER = Pattern.compile("(\"password\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"");
+
+    /**
+     * Mask any password in a raw request line, because every request is traced and a {@code connect} request may
+     * carry one.
+     */
+    static String redactSecrets(final String _requestString) {
+        if (!_requestString.contains("password")) {
+            return _requestString;
+        }
+        return PASSWORD_MEMBER.matcher(_requestString).replaceAll("$1\"***\"");
+    }
 
     public DataStreamProcessor(final InputStream _in, final PrintStream _out, final SystemConnection _conn,
             final boolean _isTestMode)
@@ -94,7 +117,7 @@ public class DataStreamProcessor implements Runnable {
                 if (StringUtils.isEmpty(requestString)) {
                     continue;
                 }
-                m_conn.getTracer().logDatastreamIn(requestString);
+                m_conn.getTracer().logDatastreamIn(redactSecrets(requestString));
                 if (requestString.startsWith("//")) {
                     continue;
                 }
@@ -132,6 +155,10 @@ public class DataStreamProcessor implements Runnable {
         }
         final JsonElement contId = reqObj.get("cont_id");
         final String typeString = type.getAsString();
+        if (IBM_I_ONLY_TYPES.contains(typeString) && !m_conn.isIBMi()) {
+            dispatch(new BadReq(this, m_conn, reqObj, "the '" + typeString + "' request is only supported on IBM i"));
+            return;
+        }
         switch (typeString) {
             case "ping":
                 dispatch(new Ping(this, m_conn, reqObj));

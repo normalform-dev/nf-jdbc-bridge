@@ -249,6 +249,9 @@ public class Tracer {
     }
 
     public static String getJtOpenComponentStatusString() {
+        if (!Jt400.isAvailable()) {
+            return "Java Toolbox components: not on the classpath";
+        }
         //@formatter:off
         final String components = String.format("CONVERSION:%B,DATASTREAM:%B,DIAGNOSTIC:%B,ERROR:%B,INFO:%B,PCML:%B,PROXY:%B,THREAD:%B",
                 Trace.isTraceConversionOn(),
@@ -265,10 +268,16 @@ public class Tracer {
     }
 
     public static String getJtOpenStatusString() {
+        if (!Jt400.isAvailable()) {
+            return "Java Toolbox (jt400): not on the classpath; IBM i requests are unavailable";
+        }
         return String.format("Java Toolbox tracing: %B,\nJava Toolbox JDBC tracing: %B", Trace.isTraceOn(), Trace.isTraceJDBCOn());
     }
 
     public static String getJtOpenFileString() {
+        if (!Jt400.isAvailable()) {
+            return "Java toolbox trace file: none";
+        }
         return "Java toolbox trace file: " + Trace.getFileName();
     }
 

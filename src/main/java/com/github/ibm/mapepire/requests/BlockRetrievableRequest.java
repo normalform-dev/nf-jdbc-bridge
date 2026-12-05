@@ -2,6 +2,8 @@ package com.github.ibm.mapepire.requests;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.*;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -11,6 +13,7 @@ import java.util.Map;
 
 import com.github.ibm.mapepire.ClientRequest;
 import com.github.ibm.mapepire.DataStreamProcessor;
+import com.github.ibm.mapepire.Jt400;
 import com.github.ibm.mapepire.MapepireServer;
 import com.github.ibm.mapepire.SystemConnection;
 import com.github.ibm.mapepire.http.BlobStore;
@@ -65,9 +68,10 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             Map<String, Object> parmInfo = new LinkedHashMap<String, Object>();
             parmInfo.put("index", i);
             parmInfo.put("type", parmMeta.getParameterTypeName(i));
+            parmInfo.put("jdbc_type", parmMeta.getParameterType(i));
             parmInfo.put("precision", parmMeta.getPrecision(i));
             parmInfo.put("scale", parmMeta.getScale(i));
-            if (parmMeta instanceof AS400JDBCParameterMetaData) {
+            if (Jt400.isAvailable() && parmMeta instanceof AS400JDBCParameterMetaData) {
                 AS400JDBCParameterMetaData db2ParmMeta = (AS400JDBCParameterMetaData) parmMeta;
                 parmInfo.put("name", db2ParmMeta.getDB2ParameterName(i));
                 parmInfo.put("ccsid", db2ParmMeta.getParameterCCSID(i));
@@ -80,7 +84,9 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     jsonValue = null;
                 } else if (value instanceof CharSequence) {
                     jsonValue = value.toString().trim();
-                } else if (value instanceof Number || value instanceof Boolean) {
+                } else if (value instanceof Number) {
+                    jsonValue = numberForResponse((Number) value, parmMeta.getParameterType(i), conn.isExactNumbers());
+                } else if (value instanceof Boolean) {
                     jsonValue = value;
                 } else if (value instanceof Blob) {
                     Blob blob = (Blob) value;
@@ -223,7 +229,9 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     if (columnType == Types.CHAR || columnType == Types.NCHAR) {
                         cellDataForResponse = ((String) cellDataForResponse).replaceAll("\\s+$", "");
                     }
-                } else if (cellData instanceof Number || cellData instanceof Boolean) {
+                } else if (cellData instanceof Number) {
+                    cellDataForResponse = numberForResponse((Number) cellData, _rs.getMetaData().getColumnType(col), _conn.isExactNumbers());
+                } else if (cellData instanceof Boolean) {
                     cellDataForResponse = cellData;
                 } else if (cellData instanceof Blob) {
                     Blob blob = (Blob) cellData;
@@ -262,6 +270,55 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             ret.add(_isTerseDataFormat ? terseRowData : mapRowData);
         }
         return ret;
+    }
+
+    /** The largest integer that a JSON number parsed as an IEEE 754 double keeps exactly: 2^53 - 1 */
+    private static final long MAX_EXACT_JSON_INTEGER = 9007199254740991L;
+    private static final BigInteger MAX_EXACT_JSON_BIG_INTEGER = BigInteger.valueOf(MAX_EXACT_JSON_INTEGER);
+
+    /**
+     * Convert a numeric value into what the response carries for it.
+     * <p>
+     * NaN and the infinities are always sent as the strings {@code NaN}, {@code Infinity} and {@code -Infinity},
+     * because JSON has no numbers for them and the reply writer would otherwise fail.
+     * <p>
+     * With exact numbers on, DECIMAL and NUMERIC values are sent as plain decimal strings that keep their scale
+     * ({@code 10.10}, never {@code 10.1} or {@code 1E+1}), and integers outside +/-(2^53 - 1) are sent as strings,
+     * because a client that parses JSON numbers into doubles would change them. Everything else stays a number.
+     *
+     * @param _value
+     *            the value the driver returned
+     * @param _sqlType
+     *            the column's or parameter's {@link Types} code
+     * @param _isExact
+     *            whether the client asked for exact numbers on {@code connect}
+     * @return the value to put in the response
+     */
+    static Object numberForResponse(final Number _value, final int _sqlType, final boolean _isExact) {
+        if (_value instanceof Double || _value instanceof Float) {
+            final double d = _value.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                return _value.toString();
+            }
+            return _value;
+        }
+        if (!_isExact) {
+            return _value;
+        }
+        if (_value instanceof BigDecimal) {
+            return ((BigDecimal) _value).toPlainString();
+        }
+        if (Types.DECIMAL == _sqlType || Types.NUMERIC == _sqlType) {
+            return _value.toString();
+        }
+        if (_value instanceof BigInteger) {
+            return ((BigInteger) _value).abs().compareTo(MAX_EXACT_JSON_BIG_INTEGER) > 0 ? _value.toString() : _value;
+        }
+        if (_value instanceof Long) {
+            final long l = _value.longValue();
+            return (l > MAX_EXACT_JSON_INTEGER || l < -MAX_EXACT_JSON_INTEGER) ? _value.toString() : _value;
+        }
+        return _value;
     }
 
     // -------------------------------------------------------------------------
@@ -382,6 +439,7 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
             final Map<String, Object> columnAttrs = new LinkedHashMap<String, Object>();
             columnAttrs.put("name", _md.getColumnName(i));
             columnAttrs.put("type", _md.getColumnTypeName(i));
+            columnAttrs.put("jdbc_type", _md.getColumnType(i));
             columnAttrs.put("display_size", _md.getColumnDisplaySize(i));
             columnAttrs.put("label", _md.getColumnLabel(i));
             columnAttrs.put("precision", _md.getPrecision(i));
