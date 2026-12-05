@@ -67,7 +67,13 @@ public class PrepareSql extends BlockRetrievableRequest {
             throw _e;
         }
         if (null != m_executeTask) {
-            m_executeTask.go();
+            try {
+                m_executeTask.go();
+            } catch (final Exception _e) {
+                // Carry the execution's cancelled or timed_out flag into this request's error reply
+                mergeReplyData(m_executeTask);
+                throw _e;
+            }
             m_rs = m_executeTask.m_rs;
             mergeReplyData(m_executeTask);
         }
@@ -152,6 +158,16 @@ public class PrepareSql extends BlockRetrievableRequest {
             default:
                 return "UNKNOWN";
         }
+    }
+
+    /** Cancel the prepare, or the execution that {@code prepare_sql_execute} runs right after it. */
+    @Override
+    public boolean cancel() throws SQLException {
+        final boolean wasPrepareRunning = super.cancel();
+        if (null != m_executeTask) {
+            return m_executeTask.cancel() || wasPrepareRunning;
+        }
+        return wasPrepareRunning;
     }
 
     PreparedStatement getStatement() {

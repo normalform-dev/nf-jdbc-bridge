@@ -104,6 +104,7 @@ public abstract class ClientRequest implements Runnable {
         } finally {
             try {
                 addReplyData("execution_time", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime));
+                m_io.requestFinished(this);
                 sendreply();
                 processAfterReplySent();
             } catch (final Exception e) {

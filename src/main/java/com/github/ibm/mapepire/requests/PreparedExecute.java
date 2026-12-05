@@ -32,6 +32,8 @@ public class PreparedExecute extends BlockRetrievableRequest {
         long batchUpdateCount = 0;
 
         PreparedStatement stmt = m_prev.getStatement();
+        beginStatement(stmt);
+        try {
         if (isBatch) {
             JsonArray arr = parms.getAsJsonArray();
             int batch_ops_added = 0;
@@ -48,6 +50,12 @@ public class PreparedExecute extends BlockRetrievableRequest {
                 addJsonArrayParameters(stmt, parms.getAsJsonArray());
             }
             hasResultSet = stmt.execute();
+        }
+        } catch (final SQLException _e) {
+            noteInterruption(_e);
+            throw _e;
+        } finally {
+            endStatement();
         }
 
         if (hasResultSet) {

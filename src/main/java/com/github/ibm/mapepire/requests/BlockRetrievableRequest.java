@@ -37,9 +37,66 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
      */
     private final List<BlobStore.BlobEntry> m_pendingOutputParamSpools = new LinkedList<>();
 
+    /** The statement this request is executing right now, so that a cancel request can reach it; null when idle. */
+    private volatile Statement m_runningStmt = null;
+    /** Set by {@link #cancel()}, and checked once the statement is in place, so an early cancel still counts. */
+    private volatile boolean m_isCancelRequested = false;
+
     protected BlockRetrievableRequest(DataStreamProcessor _io, SystemConnection _conn, JsonObject _reqObj) {
         super(_io, _conn, _reqObj);
         m_isTerseData = getRequestFieldBoolean("terse", false);
+    }
+
+    /**
+     * Get ready to execute a statement for this request: apply the request's {@code timeout} (in seconds), and make
+     * the statement reachable by {@link #cancel()}. Call {@link #endStatement()} when the execution returns.
+     *
+     * @throws SQLException
+     *             with SQLSTATE 57014 if the request was cancelled before its statement started
+     */
+    protected void beginStatement(final Statement _stmt) throws SQLException {
+        // A prepared statement is reused across executions, so a timeout set by an earlier execution is cleared
+        if (null != getRequestField("timeout") || 0 != _stmt.getQueryTimeout()) {
+            _stmt.setQueryTimeout(Math.max(0, getRequestFieldInt("timeout", 0)));
+        }
+        m_runningStmt = _stmt;
+        if (m_isCancelRequested) {
+            m_runningStmt = null;
+            throw new SQLException("The statement was cancelled before it started", "57014");
+        }
+    }
+
+    protected void endStatement() {
+        m_runningStmt = null;
+    }
+
+    /**
+     * Cancel this request's statement with {@link Statement#cancel()}. If the statement has not started yet, it is
+     * refused when it does. Runs on the thread that reads requests, never on the thread running the statement.
+     *
+     * @return {@code true} if a statement was executing and was sent the cancel
+     */
+    public boolean cancel() throws SQLException {
+        m_isCancelRequested = true;
+        final Statement stmt = m_runningStmt;
+        if (null == stmt) {
+            return false;
+        }
+        stmt.cancel();
+        return true;
+    }
+
+    /**
+     * Say in the reply whether a failed statement was cancelled or ran past its timeout. Drivers report both with
+     * SQLSTATE 57014 (pgjdbc implements its timeout with a cancel), so the reply carries {@code cancelled} or
+     * {@code timed_out} to tell them apart.
+     */
+    protected void noteInterruption(final SQLException _e) {
+        if (m_isCancelRequested) {
+            addReplyData("cancelled", true);
+        } else if (0 < getRequestFieldInt("timeout", 0) && (_e instanceof SQLTimeoutException || "57014".equals(_e.getSQLState()))) {
+            addReplyData("timed_out", true);
+        }
     }
 
     synchronized List<Object> getNextDataBlock(final int _numRows) throws SQLException {
@@ -205,11 +262,12 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
                     ret.m_deferredRs = _rs;
                     ret.m_deferredCloseStatement = !(_rs.getStatement() instanceof PreparedStatement);
                 } else {
-                    // No pending spools — safe to close now
-                    if (_rs.getStatement() instanceof PreparedStatement) {
+                    // No pending spools — safe to close now. A DatabaseMetaData result set may have no statement.
+                    final Statement owner = _rs.getStatement();
+                    if (null == owner || owner instanceof PreparedStatement) {
                         _rs.close();
                     } else {
-                        _rs.getStatement().close();
+                        owner.close();
                     }
                 }
                 break;
