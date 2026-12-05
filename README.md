@@ -1,6 +1,6 @@
 # nf-jdbc-bridge
 
-nf-jdbc-bridge lets a program query any database that has a JDBC driver by exchanging JSON messages with a Java process over its standard input and output. It is a fork of the [Mapepire server](https://github.com/Mapepire-IBMi/mapepire-server), which was built for Db2 for i, and it speaks the same message protocol, the Mapepire protocol, with a few added fields and requests. [Normal Form](https://github.com/normalform-dev/nf), a tool that lets AI agents answer questions about SQL databases through scripts whose every database call it checks, uses it as its JDBC option: for a database without a native Node adapter, Normal Form starts the bridge as a child process and sends it SQL.
+nf-jdbc-bridge lets a program query any database that has a JDBC driver by exchanging JSON messages with a Java process over its standard input and output. It is a fork of the [Mapepire server](https://github.com/Mapepire-IBMi/mapepire-server), which was built for Db2 for i, and it speaks the same message protocol, the Mapepire protocol, with a few added fields and requests. [NormalForm](https://github.com/normalform-dev/nf), a tool that lets AI agents answer questions about SQL databases through scripts whose every database call it checks, uses it as its JDBC option: for a database without a native Node adapter, NormalForm starts the bridge as a child process and sends it SQL.
 
 This page explains how the bridge works and walks through a first query against PostgreSQL. Every request and field is listed in [the protocol reference](docs/PROTOCOL.md).
 
@@ -10,7 +10,7 @@ Your program starts the bridge with `--single`, writes one JSON request per line
 
 ```mermaid
 sequenceDiagram
-    participant App as Your program (Normal Form)
+    participant App as Your program (NormalForm)
     participant Bridge as nf-jdbc-bridge (java --single)
     participant Driver as JDBC driver (pgjdbc for PostgreSQL, ...)
     participant DB as Database
