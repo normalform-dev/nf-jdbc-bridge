@@ -501,6 +501,9 @@ public class SystemConnection {
             m_conn.setClientInfo(m_clientRegs.getProperties(_applicationName));
             return m_conn;
 
+        } catch (final SQLException _e) {
+            // Keep the driver's own exception, so that the reply carries its SQLSTATE (28P01 for a wrong password)
+            throw _e;
         } catch (final Exception _e) {
             throw new SQLException(_e);
         }
