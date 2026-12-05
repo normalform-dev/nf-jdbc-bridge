@@ -69,13 +69,14 @@ jobs:
         path: staging/opt/mapepire
         if-no-files-found: error
 
+    # The install and deploy steps push to upstream's IBM i with upstream's secrets, so they only run there
     - name: Install NPM Dependencies
-      if: ${{ github.base_ref == '' }}
+      if: ${{ github.base_ref == '' && github.repository == 'Mapepire-IBMi/mapepire-server' }}
       run: npm i -g @ibm/ibmi-ci
             
     - name: Deploy Server to IBM i
       working-directory: staging/opt/zip
-      if: ${{ github.base_ref == '' }}
+      if: ${{ github.base_ref == '' && github.repository == 'Mapepire-IBMi/mapepire-server' }}
       run: |
         ici \
           --rcwd "/home/${{ secrets.IBMI_USER }}" \
