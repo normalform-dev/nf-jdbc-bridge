@@ -60,6 +60,11 @@ public class PreparedExecute extends BlockRetrievableRequest {
 
         if (hasResultSet) {
             this.m_rs = stmt.getResultSet();
+        } else {
+            m_isDone = true;
+        }
+        m_prev.executed(this);
+        if (hasResultSet) {
             final int numRows = super.getRequestFieldInt("rows", 1000);
             addReplyData("has_results", true);
             addReplyData("update_count", stmt.getLargeUpdateCount());
@@ -72,7 +77,7 @@ public class PreparedExecute extends BlockRetrievableRequest {
             addReplyData("has_results", false);
             addReplyData("update_count", batchUpdateCount != 0 ? batchUpdateCount : stmt.getLargeUpdateCount());
             addReplyData("output_parms", getOutputParms(stmt));
-            addReplyData("is_done", m_isDone = true);
+            addReplyData("is_done", true);
         }
     }
 

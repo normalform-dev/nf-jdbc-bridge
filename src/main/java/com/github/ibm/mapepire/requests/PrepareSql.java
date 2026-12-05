@@ -20,6 +20,12 @@ public class PrepareSql extends BlockRetrievableRequest {
 
     private PreparedStatement m_stmt = null;
     private final PreparedExecute m_executeTask;
+    /**
+     * The latest {@code execute} of this statement, whose result {@code sqlmore} and {@code sqlclose} on this
+     * statement's id reach. A JDBC statement has one open result set, which each execution replaces, so only the
+     * latest execution's rows can still be fetched. Null until an {@code execute} has run.
+     */
+    private volatile PreparedExecute m_latestExecute = null;
 
     public PrepareSql(final DataStreamProcessor _io, final SystemConnection _conn, final JsonObject _reqObj,
             final boolean _isImmediateExecute) {
@@ -174,6 +180,19 @@ public class PrepareSql extends BlockRetrievableRequest {
         return m_stmt;
     }
 
+    /** Record an {@code execute} of this statement that has run, so that paging continues its result. */
+    void executed(final PreparedExecute _execute) {
+        if (_execute != m_executeTask) {
+            m_latestExecute = _execute;
+        }
+    }
+
+    @Override
+    synchronized List<Object> getNextDataBlock(final int _numRows) throws SQLException {
+        final PreparedExecute latest = m_latestExecute;
+        return null != latest ? latest.getNextDataBlock(_numRows) : super.getNextDataBlock(_numRows);
+    }
+
     /**
      * Report whether this request has no more data to fetch. A prepare-only request is always done; a
      * prepare-and-execute request is done when the execution has returned all of its rows.
@@ -182,6 +201,10 @@ public class PrepareSql extends BlockRetrievableRequest {
      */
     @Override
     public boolean isDone() {
+        final PreparedExecute latest = m_latestExecute;
+        if (null != latest) {
+            return latest.isDone();
+        }
         if (null != m_executeTask) {
             return m_isDone || m_executeTask.isDone();
         }
@@ -202,6 +225,10 @@ public class PrepareSql extends BlockRetrievableRequest {
         if (null != m_executeTask) {
             m_executeTask.processAfterReplySent();
         }
+        final PreparedExecute latest = m_latestExecute;
+        if (null != latest) {
+            latest.processAfterReplySent();
+        }
     }
 
     /**
@@ -213,6 +240,10 @@ public class PrepareSql extends BlockRetrievableRequest {
         try {
             if (null != m_executeTask) {
                 m_executeTask.closeResources();
+            }
+            final PreparedExecute latest = m_latestExecute;
+            if (null != latest) {
+                latest.closeResources();
             }
             super.closeResources();
         } finally {
