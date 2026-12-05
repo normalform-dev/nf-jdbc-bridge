@@ -1,6 +1,6 @@
 # mapepire-jdbc: notes on the fork
 
-This repository is a private fork of [Mapepire-IBMi/mapepire-server](https://github.com/Mapepire-IBMi/mapepire-server) that lets the server reach any database with a JDBC driver, not only Db2 for i. Normal Form will use it as the bridge for JDBC engines (see Phase 2 of `docs/ROADMAP.md` in the Normal Form repository). The work lives on the `jdbc-generic` branch. `main` is an unchanged mirror of upstream `main`, and the `upstream` remote points at the original repository with pushing disabled.
+This repository is a private fork of [Mapepire-IBMi/mapepire-server](https://github.com/Mapepire-IBMi/mapepire-server) that lets the server reach any database with a JDBC driver, not only Db2 for i. Normal Form will use it as the bridge for JDBC engines (see Phase 2 of `docs/ROADMAP.md` in the Normal Form repository). The work lives on the `jdbc-generic` branch. `main` is upstream `main` plus one commit that turns off the weekly CodeQL run and Dependabot, and the `upstream` remote points at the original repository with pushing disabled.
 
 The changes are additive. A client that never sends the new fields gets the same values it got before, with two kinds of difference. Replies carry new fields (`jdbc_type` in metadata), and NaN and the infinities arrive as strings, where before the server exited. A server that is never given a JDBC URL connects to IBM i the way it always has.
 
@@ -83,7 +83,7 @@ The build also passes with `-Dmaven.compiler.release=8`, so the code uses only J
 - **Timeouts are whole seconds**, because `setQueryTimeout` takes seconds.
 - **Requests share one JDBC connection and run on their own threads.** That is upstream design. `commit` and `rollback` therefore run as soon as they arrive, so a client must wait for the reply to the statement it wants committed. Normal Form should send one statement at a time per connection.
 - **The protocol package and clients do not know the new messages.** `mapepire-protocol` (schemas and `PROTOCOL.md`) and `mapepire-js` are unchanged.
-- **Upstream automation came along with the history.** The mirror carried upstream's GitHub Actions (a build on pushes to `main`, a weekly CodeQL scan and a manual release workflow), its Dependabot configuration and about twenty upstream branches. They were left as they are.
+- **Some upstream automation came along with the history.** The mirror carried upstream's GitHub Actions and about twenty upstream branches. The weekly CodeQL schedule and the Dependabot configuration have been removed on `main`, because GitHub reads both from the default branch. Builds on pushes and pull requests to `main`, CodeQL on the same events, and the manual release workflow remain. CodeQL results need GitHub Advanced Security to upload from a private repository, so those runs may fail.
 
 ## What each remaining roadmap item needs
 
