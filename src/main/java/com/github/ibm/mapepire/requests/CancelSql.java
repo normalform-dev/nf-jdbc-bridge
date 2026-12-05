@@ -10,6 +10,9 @@ import com.google.gson.JsonObject;
  * {@code sql}, {@code prepare_sql_execute} or {@code execute} request. The cancelled request answers for itself,
  * with {@code success: false} and {@code cancelled: true}; this request only reports whether its target was still
  * in flight.
+ * <p>
+ * Like most requests it runs on its own thread, because jt400's {@code Statement.cancel()} blocks until the statement
+ * stops, and a cancel on the thread that reads requests would hold up every request behind it.
  */
 public class CancelSql extends ClientRequest {
 
@@ -27,11 +30,5 @@ public class CancelSql extends ClientRequest {
         if (null != m_target) {
             addReplyData("executing", m_target.cancel());
         }
-    }
-
-    /** Run on the thread that reads requests, so a cancel is never queued behind the statement it cancels. */
-    @Override
-    public boolean isForcedSynchronous() {
-        return true;
     }
 }

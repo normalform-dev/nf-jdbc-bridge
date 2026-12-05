@@ -16,104 +16,15 @@ The queries are self-contained (generate_series and literals), so they run as a 
 """
 import json
 import os
-import subprocess
 import sys
-import threading
 import time
+
+from mapepire_single import Server, check, col, failures
 
 CP = os.environ["MAPEPIRE_CP"]
 URL = os.environ.get("PG_URL", "jdbc:postgresql://127.0.0.1:54329/shop")
 USER = os.environ.get("PG_USER", "nf_reader")
 PASSWORD = os.environ["PG_PASSWORD"]
-
-
-class Server:
-    def __init__(self):
-        self.proc = subprocess.Popen(
-            ["java", "-cp", CP, "com.github.ibm.mapepire.MapepireServer", "--single"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-        self.replies = {}
-        self.cond = threading.Condition()
-        self.stderr_lines = []
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
-
-    def _read_stdout(self):
-        assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                reply = json.loads(line)
-            except ValueError:
-                # Anything on stdout that is not a JSON reply would corrupt the protocol: record it loudly
-                reply = {"id": "<non-json>", "raw": line}
-            with self.cond:
-                self.replies.setdefault(reply.get("id"), []).append(reply)
-                self.cond.notify_all()
-
-    def _read_stderr(self):
-        assert self.proc.stderr is not None
-        for line in self.proc.stderr:
-            self.stderr_lines.append(line.rstrip())
-
-    def send(self, req, timeout=30):
-        shown = dict(req)
-        if "password" in shown:
-            shown["password"] = "***"
-        print(">>> " + json.dumps(shown))
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        return self.wait(req["id"], timeout)
-
-    def send_nowait(self, req):
-        print(">>> " + json.dumps(req))
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-
-    def wait(self, rid, timeout=30):
-        deadline = time.time() + timeout
-        with self.cond:
-            while not self.replies.get(rid):
-                left = deadline - time.time()
-                if left <= 0:
-                    raise TimeoutError("no reply for id " + rid)
-                self.cond.wait(left)
-            reply = self.replies[rid].pop(0)
-        shown = reply
-        if "tracedata" in reply:
-            shown = dict(reply, tracedata="<%d characters of trace, checked below>" % len(reply["tracedata"]))
-        print("<<< " + json.dumps(shown))
-        return reply
-
-    def close(self):
-        try:
-            self.send({"id": "bye", "type": "exit"}, timeout=10)
-        except Exception:
-            pass
-        self.proc.wait(timeout=10)
-        if "<non-json>" in self.replies:
-            raise AssertionError("stdout carried non-protocol output: %r" % self.replies["<non-json>"])
-
-
-failures = []
-
-
-def check(label, ok):
-    print(("PASS " if ok else "FAIL ") + label)
-    if not ok:
-        failures.append(label)
-
-
-def col(row, name):
-    """Read a catalog column by its JDBC name. Drivers differ in case: pgjdbc says table_schem, the spec TABLE_SCHEM."""
-    for k, v in row.items():
-        if k.upper() == name:
-            return v
-    raise KeyError(name)
 
 
 def stretch_checks(s, connect):
@@ -211,7 +122,20 @@ def stretch_checks(s, connect):
 
 
 def main():
-    s = Server()
+    s = Server(CP, secrets=[PASSWORD, os.environ.get("PG_WRITER_PASSWORD")])
+
+    # Before any connect the server treats the connection as IBM i. Without jt400 every IBM i request, and a connect
+    # with no URL, must fail with a reply rather than a missing-class error that kills the server.
+    if "jt400" not in CP:
+        for t, extra in (("rccl", {"cmd": "X"}), ("getrccljob", {}), ("getcldoc", {"path": "X"}),
+                         ("getcmdxml", {"cmd": "X"}), ("cl", {"cmd": "X"}), ("dove", {"sql": "values 1"}),
+                         ("getdbjob", {})):
+            r = s.send(dict({"id": "pre-" + t, "type": t}, **extra))
+            # getdbjob answers with upstream's placeholder job name; the rest fail. Either way the server replies.
+            check("before connect, without jt400: %s gets a reply" % t, r["success"] is False or t == "getdbjob")
+        r = s.send({"id": "pre-connect", "type": "connect"})
+        check("without jt400: connect with no URL fails with a reply",
+              r["success"] is False and "jt400" in r.get("error", ""))
     connect = {"id": "c1", "type": "connect", "url": URL, "user": USER, "password": PASSWORD,
                "application": "nf-smoke", "exact_numbers": True}
     r = s.send(connect)
@@ -268,6 +192,14 @@ def main():
           and r["data"][0]["maybe"] == "set")
     r = s.send({"id": "cl2", "type": "sqlclose", "cont_id": "p1"})
     check("sqlclose", r["success"])
+
+    # Other parameter types, bound with setObject and the type PostgreSQL inferred for each placeholder
+    r = s.send({"id": "ty1", "type": "prepare_sql_execute", "rows": 10,
+                "sql": "select d::date as day from generate_series('2026-01-01'::date, '2026-01-05'::date, '1 day') as d "
+                       "where d::date >= ? and d < ? and ? and ?::uuid is not null and (?::jsonb ->> 'k') = 'v' order by d",
+                "parameters": ["2026-01-03", "2026-01-05 00:00:00", True, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "{\"k\": \"v\"}"]})
+    check("date, timestamp, boolean, uuid and jsonb parameters bind",
+          r["success"] and [x["day"] for x in r.get("data", [])] == ["2026-01-03", "2026-01-04"])
 
     # The old behavior is still the default: without exact_numbers a decimal is a JSON number
     old = dict(connect, id="c2")

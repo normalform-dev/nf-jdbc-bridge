@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import com.github.ibm.mapepire.ClientRequest;
 import com.github.ibm.mapepire.DataStreamProcessor;
@@ -72,9 +73,14 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
 
     /**
      * Cancel this request's statement with {@link Statement#cancel()}. If the statement has not started yet, it is
-     * refused when it does. Runs on the thread that reads requests, never on the thread running the statement.
+     * refused when it does. Runs on the cancel request's own thread, because some drivers (jt400) block in
+     * {@code cancel()} until the statement stops.
+     * <p>
+     * A driver may ignore a cancel that arrives after the statement is in place here but before the driver counts it
+     * as executing (pgjdbc does), so the cancel is repeated, with growing pauses, until the statement stops or
+     * {@link #CANCEL_RETRY_SECONDS} pass.
      *
-     * @return {@code true} if a statement was executing and was sent the cancel
+     * @return {@code true} if a statement was in place and was sent the cancel
      */
     public boolean cancel() throws SQLException {
         m_isCancelRequested = true;
@@ -82,19 +88,38 @@ public abstract class BlockRetrievableRequest extends ClientRequest {
         if (null == stmt) {
             return false;
         }
-        stmt.cancel();
-        return true;
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CANCEL_RETRY_SECONDS);
+        long pauseMillis = 10;
+        while (true) {
+            stmt.cancel();
+            if (stmt != m_runningStmt || System.nanoTime() > deadline) {
+                return true;
+            }
+            try {
+                Thread.sleep(pauseMillis);
+            } catch (final InterruptedException _e) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+            if (stmt != m_runningStmt) {
+                return true;
+            }
+            pauseMillis = Math.min(500, pauseMillis * 2);
+        }
     }
 
+    /** How long {@link #cancel()} keeps repeating a cancel that the driver has not acted on */
+    private static final int CANCEL_RETRY_SECONDS = 5;
+
     /**
-     * Say in the reply whether a failed statement was cancelled or ran past its timeout. Drivers report both with
-     * SQLSTATE 57014 (pgjdbc implements its timeout with a cancel), so the reply carries {@code cancelled} or
-     * {@code timed_out} to tell them apart.
+     * Say in the reply whether a failed statement was cancelled or ran past its timeout. A driver reports both the
+     * same way (pgjdbc with SQLSTATE 57014, jt400 with HY008, because both implement the timeout with a cancel), so
+     * the reply carries {@code cancelled} or {@code timed_out} to tell them apart.
      */
     protected void noteInterruption(final SQLException _e) {
         if (m_isCancelRequested) {
             addReplyData("cancelled", true);
-        } else if (0 < getRequestFieldInt("timeout", 0) && (_e instanceof SQLTimeoutException || "57014".equals(_e.getSQLState()))) {
+        } else if (0 < getRequestFieldInt("timeout", 0) && (_e instanceof SQLTimeoutException || "57014".equals(_e.getSQLState()) || "HY008".equals(_e.getSQLState()))) {
             addReplyData("timed_out", true);
         }
     }
