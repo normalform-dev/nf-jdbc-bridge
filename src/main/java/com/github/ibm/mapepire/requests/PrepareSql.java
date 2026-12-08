@@ -119,21 +119,29 @@ public class PrepareSql extends BlockRetrievableRequest {
             metaData.put("columns", columnMetaData);
         }
 
-        final ParameterMetaData pMeta = m_stmt.getParameterMetaData();
-        if (null != pMeta) {
-            addReplyData("parameter_count", pMeta.getParameterCount());
-            final List<Object> parameterList = new LinkedList<Object>();
-            for (int i = 1; i <= pMeta.getParameterCount(); ++i) {
-                final Map<String, Object> parmData = new LinkedHashMap<String, Object>();
-                parmData.put("type", pMeta.getParameterTypeName(i));
-                parmData.put("jdbc_type", pMeta.getParameterType(i));
-                parmData.put("mode", getModeString(pMeta.getParameterMode(i)));
-                parmData.put("precision", pMeta.getPrecision(i));
-                parmData.put("scale", pMeta.getScale(i));
-                parmData.put("name", getDb2ParameterName(m_stmt, i));
-                parameterList.add(parmData);
+        // Some drivers (MySQL Connector/J by default) cannot describe parameters: getParameterMetaData or the type
+        // of a parameter throws. The reply then has no parameters, and execute binds each value by its JSON type.
+        try {
+            final ParameterMetaData pMeta = m_stmt.getParameterMetaData();
+            if (null != pMeta) {
+                final List<Object> parameterList = new LinkedList<Object>();
+                for (int i = 1; i <= pMeta.getParameterCount(); ++i) {
+                    final Map<String, Object> parmData = new LinkedHashMap<String, Object>();
+                    parmData.put("type", pMeta.getParameterTypeName(i));
+                    parmData.put("jdbc_type", pMeta.getParameterType(i));
+                    parmData.put("mode", getModeString(pMeta.getParameterMode(i)));
+                    parmData.put("precision", pMeta.getPrecision(i));
+                    parmData.put("scale", pMeta.getScale(i));
+                    parmData.put("name", getDb2ParameterName(m_stmt, i));
+                    parameterList.add(parmData);
+                }
+                addReplyData("parameter_count", pMeta.getParameterCount());
+                metaData.put("parameters", parameterList);
             }
-            metaData.put("parameters", parameterList);
+        } catch (final SQLException _e) {
+            if (getSystemConnection().isIBMi()) {
+                throw _e;
+            }
         }
 
         addReplyData("metadata", metaData);

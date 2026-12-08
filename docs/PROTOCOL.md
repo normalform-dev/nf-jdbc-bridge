@@ -36,6 +36,7 @@ A failed reply also carries these fields:
 | `connect` | See the next table. Connecting again closes the existing connection first. | `job`: the server job on IBM i, `null` elsewhere |
 | `ping` | | `alive`: the bridge is responsive<br>`db_alive`: a database connection is open |
 | `getversion` | | `version`, `build_date` |
+| `dbinfo` | | Fork addition. What the driver's `DatabaseMetaData` says, each `null` when the driver cannot say: `product`, `product_version`, `driver`, `driver_version`, `user`, `schema` and `catalog` (where unqualified names resolve), `quote` (the identifier quote), `unquoted_case` (`upper`, `lower` or `mixed`), `schemas_in_tables`, `catalogs_in_tables`, `catalog_separator`, `transactions`, `read_only`, and the comma-separated lists `keywords`, `numeric_functions`, `string_functions` and `time_functions` |
 | `exit` | | Replies, then exits at once without waiting for running requests. |
 
 Every SQL, catalog and transaction request sent before a successful `connect` fails with `Not connected`.
@@ -50,6 +51,7 @@ Every SQL, catalog and transaction request sent before a successful `connect` fa
 | `exact_numbers` | `false` | Fork addition. Sends DECIMAL and NUMERIC values as decimal strings that keep their scale (`"10.10"`), and integers outside ±(2^53−1) as strings. Other numbers stay JSON numbers. |
 | `props` | none | Driver properties as one string, `name=value;name=value`. |
 | `application` | none | The application name that the database sees. |
+| `read_only` | `false` | Fork addition. Ask the driver to make the connection read-only with `setReadOnly(true)`. Best effort: the reply's `read_only` says whether the driver took it, because many drivers ignore it and some refuse it once connected. |
 | `technique` | `tcp` | IBM i only. `cli` uses the native IBM i connection when the bridge runs on IBM i. |
 
 In daemon mode the bridge refuses a `connect` that carries `url`, `driver`, `user` or `password`. It reads the URL from the `mapepire.jdbc.url` system property and the driver from `mapepire.jdbc.driver`, and it signs on with the credentials the client authenticated with.
@@ -97,7 +99,7 @@ Fork addition. `catalog` reads the driver's `DatabaseMetaData` and replies in th
 
 | Field | Meaning |
 |---|---|
-| `kind` | `schemas`, `tables`, `columns`, `primary_keys` or `foreign_keys`. The last two need `table`. |
+| `kind` | `schemas`, `catalogs`, `tables`, `columns`, `primary_keys` or `foreign_keys`. The last two need `table`; `catalogs` takes no filter. |
 | `catalog`, `schema`, `table`, `column` | Filters, with JDBC pattern rules (`%` and `_`) where JDBC allows them. |
 | `types` | For `tables`, an array of table types such as `["TABLE","VIEW"]`. |
 | `rows`, `terse` | As for `sql`. |
@@ -153,6 +155,6 @@ Set them with `-D` on the `java` command, for example `java -Dcodeserver.verbose
 ## Behavior on databases other than Db2 for i
 
 - `job` is `null` in every reply.
-- The bridge binds parameters with `setObject` and each parameter's `java.sql.Types` code, because a strict driver such as pgjdbc would send a string as `varchar`.
+- The bridge binds parameters with `setObject` and each parameter's `java.sql.Types` code, because a strict driver such as pgjdbc would send a string as `varchar`. A driver that cannot describe its parameters, such as MySQL Connector/J by default, gets each value in its JSON type instead (a number, a boolean or a string), and the `prepare_sql` reply leaves out `parameters`.
 - The bridge refuses basic-query-only mode, because it enforces that mode with Db2 for i features.
 - NaN and the infinities arrive as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, on every database.

@@ -94,9 +94,9 @@ public class PreparedExecute extends BlockRetrievableRequest {
                 } else if (stmt instanceof CallableStatement
                         && ParameterMetaData.parameterModeInOut == stmt.getParameterMetaData().getParameterMode(i)) {
                     ((CallableStatement) stmt).registerOutParameter(i, stmt.getParameterMetaData().getParameterType(i));
-                    setParameterValue(stmt, i, element.getAsString(), isIBMi);
+                    setParameterValue(stmt, i, element, isIBMi);
                 } else {
-                    setParameterValue(stmt, i, element.getAsString(), isIBMi);
+                    setParameterValue(stmt, i, element, isIBMi);
                 }
             }
         }
@@ -106,10 +106,22 @@ public class PreparedExecute extends BlockRetrievableRequest {
      * Bind one parameter from its JSON text. Db2 for i converts a string to the parameter's type on its own, so on
      * IBM i every non-binary value is bound with {@code setString}, as before. Other drivers can be strict (pgjdbc
      * sends a string as {@code varchar}, and PostgreSQL then has no {@code integer = varchar} operator), so there the
-     * value is bound with {@code setObject} and the parameter's {@link Types} code, and the driver converts it.
+     * value is bound with {@code setObject} and the parameter's {@link Types} code, and the driver converts it. A
+     * driver that cannot describe its parameters (MySQL Connector/J by default) gets the value in the JSON type it
+     * arrived as: a number as a number, a boolean as a boolean, anything else as a string.
      */
-    private static void setParameterValue(PreparedStatement stmt, int i, String value, boolean isIBMi) throws SQLException {
-        int paramType = stmt.getParameterMetaData().getParameterType(i);
+    private static void setParameterValue(PreparedStatement stmt, int i, JsonElement element, boolean isIBMi) throws SQLException {
+        final String value = element.getAsString();
+        int paramType;
+        try {
+            paramType = stmt.getParameterMetaData().getParameterType(i);
+        } catch (final SQLException _e) {
+            if (isIBMi) {
+                throw _e;
+            }
+            setUntypedValue(stmt, i, element);
+            return;
+        }
         switch (paramType) {
             case Types.BLOB:
             case Types.BINARY:
@@ -139,6 +151,22 @@ public class PreparedExecute extends BlockRetrievableRequest {
                     stmt.setObject(i, value, paramType);
                 }
                 break;
+        }
+    }
+
+    private static void setUntypedValue(PreparedStatement stmt, int i, JsonElement element) throws SQLException {
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isBoolean()) {
+            stmt.setBoolean(i, element.getAsBoolean());
+        } else if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
+            final java.math.BigDecimal n = element.getAsBigDecimal();
+            if (n.scale() <= 0 && n.compareTo(java.math.BigDecimal.valueOf(Long.MAX_VALUE)) <= 0
+                    && n.compareTo(java.math.BigDecimal.valueOf(Long.MIN_VALUE)) >= 0) {
+                stmt.setLong(i, n.longValueExact());
+            } else {
+                stmt.setBigDecimal(i, n);
+            }
+        } else {
+            stmt.setString(i, element.getAsString());
         }
     }
 

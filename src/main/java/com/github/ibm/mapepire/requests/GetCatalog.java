@@ -14,6 +14,7 @@ import com.google.gson.JsonObject;
  * implements. The {@code kind} field picks what to read:
  * <ul>
  * <li>{@code schemas}: {@code getSchemas(catalog, schema)}</li>
+ * <li>{@code catalogs}: {@code getCatalogs()}, which takes no filter</li>
  * <li>{@code tables}: {@code getTables(catalog, schema, table, types)}</li>
  * <li>{@code columns}: {@code getColumns(catalog, schema, table, column)}</li>
  * <li>{@code primary_keys}: {@code getPrimaryKeys(catalog, schema, table)}, which needs {@code table}</li>
@@ -43,6 +44,9 @@ public class GetCatalog extends BlockRetrievableRequest {
             case "schemas":
                 m_rs = md.getSchemas(catalog, schema);
                 break;
+            case "catalogs":
+                m_rs = md.getCatalogs();
+                break;
             case "tables":
                 m_rs = md.getTables(catalog, schema, table, getTypes());
                 break;
@@ -56,7 +60,7 @@ public class GetCatalog extends BlockRetrievableRequest {
                 m_rs = md.getImportedKeys(catalog, schema, requireTable(table, kind));
                 break;
             default:
-                throw new IllegalArgumentException("Unknown catalog kind '" + kind + "'; expected schemas, tables, columns, primary_keys or foreign_keys");
+                throw new IllegalArgumentException("Unknown catalog kind '" + kind + "'; expected schemas, catalogs, tables, columns, primary_keys or foreign_keys");
         }
         addReplyData("metadata", getResultMetaDataForResponse());
         final List<Object> data = getNextDataBlock(getRequestFieldInt("rows", 1000));

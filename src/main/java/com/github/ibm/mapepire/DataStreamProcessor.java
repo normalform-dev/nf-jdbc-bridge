@@ -19,6 +19,7 @@ import com.github.ibm.mapepire.requests.BadReq;
 import com.github.ibm.mapepire.requests.BlockRetrievableRequest;
 import com.github.ibm.mapepire.requests.CancelSql;
 import com.github.ibm.mapepire.requests.GetCatalog;
+import com.github.ibm.mapepire.requests.GetDbInfo;
 import com.github.ibm.mapepire.requests.TransactionControl;
 import com.github.ibm.mapepire.requests.CloseSqlCursor;
 import com.github.ibm.mapepire.requests.DoVe;
@@ -276,6 +277,9 @@ public class DataStreamProcessor implements Runnable {
                 break;
             case "getversion":
                 dispatch(new GetVersion(this, m_conn, reqObj));
+                break;
+            case "dbinfo":
+                dispatch(new GetDbInfo(this, m_conn, reqObj));
                 break;
             case "setconfig":
                 dispatch(new SetConfig(this, m_conn, reqObj));

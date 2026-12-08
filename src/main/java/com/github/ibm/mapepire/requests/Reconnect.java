@@ -5,6 +5,8 @@ import com.github.ibm.mapepire.DataStreamProcessor;
 import com.github.ibm.mapepire.MapepireServer;
 import com.github.ibm.mapepire.SystemConnection;
 import com.github.ibm.mapepire.SystemConnection.ConnectionMethod;
+import java.sql.SQLException;
+
 import com.github.theprez.jcmdutils.StringUtils;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -49,6 +51,19 @@ public class Reconnect extends ClientRequest {
         conn.setJdbcTarget(getJdbcTarget());
         conn.setExactNumbers(getRequestFieldBoolean("exact_numbers", false));
         conn.reconnect(technique, jdbcProps, appName);
+        // Fork addition. A hint to the driver that the connection only reads. Some drivers enforce it, many ignore it
+        // and a few refuse it once connected, so it is best effort: the reply's read_only says whether the driver
+        // took it, and a client must not rely on it alone.
+        if (getRequestFieldBoolean("read_only", false)) {
+            boolean readOnly;
+            try {
+                conn.getJdbcConnection().setReadOnly(true);
+                readOnly = conn.getJdbcConnection().isReadOnly();
+            } catch (final SQLException _e) {
+                readOnly = false;
+            }
+            addReplyData("read_only", readOnly);
+        }
         addReplyData("job", getSystemConnection().getJdbcJobName());
     }
 
